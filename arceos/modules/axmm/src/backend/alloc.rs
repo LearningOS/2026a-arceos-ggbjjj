@@ -41,14 +41,20 @@ impl Backend {
             populate
         );
         if populate {
-            // allocate all possible physical frames for populated mapping.
+            // A populated mapping needs a frame for every page.
             for addr in PageIter4K::new(start, start + size).unwrap() {
-                if let Some(frame) = alloc_frame(true) {
-                    if let Ok(tlb) = pt.map(addr, frame, PageSize::Size4K, flags) {
-                        tlb.ignore(); // TLB flush on map is unnecessary, as there are no outdated mappings.
-                    } else {
-                        return false;
-                    }
+                let Some(frame) = alloc_frame(true) else {
+                    self.unmap_alloc(start, addr.as_usize() - start.as_usize(), pt, populate);
+                    return false;
+                };
+                if pt
+                    .map(addr, frame, PageSize::Size4K, flags)
+                    .map(|tlb| tlb.ignore())
+                    .is_err()
+                {
+                    dealloc_frame(frame);
+                    self.unmap_alloc(start, addr.as_usize() - start.as_usize(), pt, populate);
+                    return false;
                 }
             }
             true

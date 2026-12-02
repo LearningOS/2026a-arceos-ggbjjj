@@ -1,13 +1,13 @@
 #![allow(dead_code)]
 
-use core::ffi::{c_void, c_char, c_int};
-use axhal::arch::TrapFrame;
-use axhal::trap::{register_trap_handler, SYSCALL};
-use axerrno::LinuxError;
-use axtask::current;
-use axtask::TaskExtRef;
-use axhal::paging::MappingFlags;
 use arceos_posix_api as api;
+use axerrno::LinuxError;
+use axhal::arch::TrapFrame;
+use axhal::paging::MappingFlags;
+use axhal::trap::{register_trap_handler, SYSCALL};
+use axtask::{current, TaskExtRef};
+use core::ffi::{c_char, c_int, c_void};
+use memory_addr::{VirtAddr, VirtAddrRange, PAGE_SIZE_4K};
 
 const SYS_IOCTL: usize = 29;
 const SYS_OPENAT: usize = 56;
@@ -66,7 +66,8 @@ impl From<MmapProt> for MappingFlags {
             flags |= MappingFlags::READ;
         }
         if value.contains(MmapProt::PROT_WRITE) {
-            flags |= MappingFlags::WRITE;
+            // RISC-V page tables require readable pages for a writable mapping.
+            flags |= MappingFlags::READ | MappingFlags::WRITE;
         }
         if value.contains(MmapProt::PROT_EXEC) {
             flags |= MappingFlags::EXECUTE;
@@ -131,16 +132,75 @@ fn handle_syscall(tf: &TrapFrame, syscall_num: usize) -> isize {
     ret
 }
 
-#[allow(unused_variables)]
 fn sys_mmap(
     addr: *mut usize,
     length: usize,
     prot: i32,
     flags: i32,
     fd: i32,
-    _offset: isize,
+    offset: isize,
 ) -> isize {
-    unimplemented!("no sys_mmap!");
+    syscall_body!(sys_mmap, {
+        let prot = MmapProt::from_bits(prot).ok_or(LinuxError::EINVAL)?;
+        let flags = MmapFlags::from_bits(flags).ok_or(LinuxError::EINVAL)?;
+        let page_mask = PAGE_SIZE_4K - 1;
+        if length == 0 || offset < 0 || offset as usize & page_mask != 0 {
+            return Err(LinuxError::EINVAL);
+        }
+        if prot.is_empty()
+            || !flags.contains(MmapFlags::MAP_PRIVATE)
+            || flags.intersects(MmapFlags::MAP_FIXED | MmapFlags::MAP_SHARED)
+        {
+            return Err(LinuxError::ENOSYS);
+        }
+        let size = length.checked_add(page_mask).ok_or(LinuxError::ENOMEM)? & !page_mask;
+        let file = if flags.contains(MmapFlags::MAP_ANONYMOUS) {
+            None
+        } else {
+            Some(api::File::from_fd(fd)?)
+        };
+
+        let task = current();
+        let mut space = task.task_ext().aspace.lock();
+        let base = space.base().max(VirtAddr::from(PAGE_SIZE_4K));
+        let limit = VirtAddrRange {
+            start: base,
+            end: space.end(),
+        };
+        let hint = VirtAddr::from(addr as usize & !page_mask);
+        let start = space
+            .find_free_area(hint, size, limit)
+            .or_else(|| space.find_free_area(base, size, limit))
+            .ok_or(LinuxError::ENOMEM)?;
+        space
+            .map_alloc(start, size, prot.into(), true)
+            .map_err(|_| LinuxError::ENOMEM)?;
+
+        if let Some(file) = file {
+            let copied = (|| -> axerrno::LinuxResult<()> {
+                let mut buffer = [0; PAGE_SIZE_4K];
+                let mut position = 0;
+                while position < length {
+                    let chunk = (length - position).min(buffer.len());
+                    let file_offset = (offset as u64)
+                        .checked_add(position as u64)
+                        .ok_or(LinuxError::EINVAL)?;
+                    let count = file.read_at(file_offset, &mut buffer[..chunk])?;
+                    if count == 0 {
+                        break;
+                    }
+                    space.write(start + position, &buffer[..count])?;
+                    position += count;
+                }
+                Ok(())
+            })();
+            if let Err(error) = copied {
+                space.unmap_alloc(start, size)?;
+                return Err(error);
+            }
+        }
+        Ok(start.as_usize())
+    })
 }
 
 fn sys_openat(dfd: c_int, fname: *const c_char, flags: c_int, mode: api::ctypes::mode_t) -> isize {

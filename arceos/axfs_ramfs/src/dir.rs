@@ -165,6 +165,44 @@ impl VfsNodeOps for DirNode {
         }
     }
 
+    fn rename(&self, src: &str, dst: &str) -> VfsResult {
+        let (src_parent, src_name) = src.rsplit_once('/').unwrap_or(("", src));
+        let (dst_parent, dst_name) = dst.rsplit_once('/').unwrap_or(("", dst));
+        if matches!(src_name, "" | "." | "..") || matches!(dst_name, "" | "." | "..") {
+            return Err(VfsError::InvalidInput);
+        }
+
+        let this = self.this.upgrade().ok_or(VfsError::NotFound)?;
+        let parent = this.clone().lookup(src_parent)?;
+        if src_parent != dst_parent && !Arc::ptr_eq(&parent, &this.lookup(dst_parent)?) {
+            return Err(VfsError::Unsupported);
+        }
+        let parent = parent
+            .as_any()
+            .downcast_ref::<DirNode>()
+            .ok_or(VfsError::NotADirectory)?;
+
+        let mut children = parent.children.write();
+        let source = children.get(src_name).ok_or(VfsError::NotFound)?;
+        if src_name == dst_name {
+            return Ok(());
+        }
+        if let Some(destination) = children.get(dst_name) {
+            let source_is_dir = source.get_attr()?.is_dir();
+            match destination.as_any().downcast_ref::<DirNode>() {
+                Some(_) if !source_is_dir => return Err(VfsError::IsADirectory),
+                Some(dir) if !dir.children.read().is_empty() => {
+                    return Err(VfsError::DirectoryNotEmpty);
+                }
+                None if source_is_dir => return Err(VfsError::NotADirectory),
+                _ => {}
+            }
+        }
+        let node = children.remove(src_name).ok_or(VfsError::NotFound)?;
+        children.insert(dst_name.into(), node);
+        Ok(())
+    }
+
     axfs_vfs::impl_vfs_dir_default! {}
 }
 

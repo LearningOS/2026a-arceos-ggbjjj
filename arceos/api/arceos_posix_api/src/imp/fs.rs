@@ -9,6 +9,7 @@ use axsync::Mutex;
 use super::fd_ops::{get_file_like, FileLike};
 use crate::{ctypes, utils::char_ptr_to_str};
 
+/// A regular file opened through the POSIX descriptor table.
 pub struct File {
     inner: Mutex<axfs::fops::File>,
 }
@@ -24,11 +25,17 @@ impl File {
         super::fd_ops::add_file_like(Arc::new(self))
     }
 
-    fn from_fd(fd: c_int) -> LinuxResult<Arc<Self>> {
+    /// Resolves an open file descriptor to a regular file.
+    pub fn from_fd(fd: c_int) -> LinuxResult<Arc<Self>> {
         let f = super::fd_ops::get_file_like(fd)?;
         f.into_any()
             .downcast::<Self>()
             .map_err(|_| LinuxError::EINVAL)
+    }
+
+    /// Reads at an explicit offset without changing the descriptor's position.
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> LinuxResult<usize> {
+        Ok(self.inner.lock().read_at(offset, buf)?)
     }
 }
 
